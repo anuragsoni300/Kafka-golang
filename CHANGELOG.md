@@ -11,7 +11,7 @@ _(Things in progress will appear here before they are committed.)_
 
 ## Step 1 — In-memory commit log
 
-**Commit:** `PENDING` (will be filled in after the first commit)
+**Commit:** [`62832ff`](https://github.com/anuragsoni300/Kafka-golang/commit/62832ff)
 
 ### Added
 - `log/log.go` — in-memory append-only log with `Append`, `Read`, `Len`.
