@@ -4,8 +4,8 @@
 // Kafka is, at its core, a "distributed commit log". A commit log is a data
 // structure with only two operations:
 //
-//   1. Append a record to the end.
-//   2. Read records starting at some position (called an "offset").
+//  1. Append a record to the end.
+//  2. Read records starting at some position (called an "offset").
 //
 // You cannot modify or delete individual records in the middle. This sounds
 // restrictive, but it's exactly what makes Kafka fast, durable, and easy to
@@ -114,6 +114,83 @@ func (l *Log) Read(offset uint64) (Record, error) {
 		return Record{}, ErrOffsetOutOfRange
 	}
 	return l.records[offset], nil
+}
+
+// ReadFrom returns up to maxRecords records starting at the given offset.
+// This is the foundation of Kafka's Fetch API.
+//
+// WHY a batch read (instead of calling Read in a loop)?
+//  1. Network efficiency. In real Kafka every Read would be a round-trip
+//     over TCP. Returning N records in one call amortizes that cost across
+//     N records: one request header, one response header, one syscall on
+//     each side. Throughput jumps by orders of magnitude.
+//  2. Disk efficiency. Once the log lives on disk (Step 3), a batch read
+//     becomes a single sequential read of a contiguous file region — the
+//     fastest thing a disk can do. It also unlocks the famous "zero-copy"
+//     trick: the kernel can splice bytes straight from the file into the
+//     socket via sendfile(2), never copying them into user space at all.
+//  3. Producer batches stay intact. Producers also send records in batches.
+//     If consumers fetched one-by-one, we'd be tearing those batches apart
+//     for no reason.
+//
+// WHY pull (consumer calls us) instead of push (we call consumer)?
+//   - Backpressure is automatic: a slow consumer just polls less often.
+//     A push broker would have to buffer (and eventually drop or block).
+//   - The consumer chooses its own pace, batch size, and starting offset —
+//     including rewinding to replay old data.
+//   - The broker stays stateless w.r.t. consumers, which is why one broker
+//     can cheaply serve thousands of them.
+//
+// WHY maxRecords (instead of returning everything from offset to the end)?
+// A real fetch is bounded by a byte budget (e.g. fetch.max.bytes) so a
+// single request can't OOM the broker or the consumer. maxRecords is the
+// count-based analogue we'll use until Step 3 introduces real byte sizes.
+//
+// WHY no error when offset == Len() (i.e. "caught up")?
+// A consumer that has read everything will repeatedly ask for the next
+// offset. That's not an error — it just means "nothing new yet, try again
+// later." We return an empty slice. Only offsets *beyond* the end are
+// genuinely out of range. (Real Kafka draws the same line: asking for the
+// log-end-offset is fine and returns empty; asking past it is an error.)
+func (l *Log) ReadFrom(offset uint64, maxRecords int) ([]Record, error) {
+	if maxRecords <= 0 {
+		return nil, nil
+	}
+
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+
+	end := uint64(len(l.records))
+	if offset == end {
+		return nil, nil // caught up, not an error
+	}
+	if offset > end {
+		return nil, ErrOffsetOutOfRange
+	}
+
+	stop := offset + uint64(maxRecords)
+	if stop > end {
+		stop = end
+	}
+
+	// WHY copy the slice AND each Value (instead of returning l.records[offset:stop])?
+	// Returning the underlying slice would expose our internal storage —
+	// the caller could mutate Record.Value bytes, or hold a reference that
+	// prevents GC, or (worst of all) see torn data if a future version of
+	// Append reallocates the backing array.
+	//
+	// Note: a plain `copy` of []Record is shallow — it duplicates the Record
+	// structs, but each Record's Value field is a []byte header that still
+	// points at our internal bytes. So we also copy each Value. Yes, it costs
+	// allocations; correctness first, we'll optimize when we go zero-copy in
+	// Step 4.
+	out := make([]Record, stop-offset)
+	for i, rec := range l.records[offset:stop] {
+		valCopy := make([]byte, len(rec.Value))
+		copy(valCopy, rec.Value)
+		out[i] = Record{Offset: rec.Offset, Value: valCopy}
+	}
+	return out, nil
 }
 
 // Len returns the number of records in the log.
