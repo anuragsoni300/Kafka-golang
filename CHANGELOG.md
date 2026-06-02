@@ -9,6 +9,29 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/).
 
 _(Things in progress will appear here before they are committed.)_
 
+## Step 4 — Index file (O(log n) reads, rebuildable cache)
+
+**Commit:** `PENDING`
+
+### Added
+- `log/segment/index.go` — sidecar `<baseOffset>.index` with fixed-size 8-byte entries: `(relOffset uint32, position uint32)` big-endian.
+  - `OpenIndex` truncates any trailing partial entry at startup.
+  - `Append(relOffset, position)` uses `WriteAt` (no shared cursor).
+  - `Lookup(target)` is a binary search for the largest entry `<= target` ("floor") — the algorithm that supports both dense and sparse indexes.
+- Wired into `Segment`:
+  - `Open` opens both files; `recover` now also **rebuilds** missing index entries from the `.log` (handles deleted or truncated indexes).
+  - `Append` writes the `.log` entry first, then the index entry (so a crash between them is recoverable).
+  - `Read` uses `Lookup` then scans forward in the `.log` — O(log n) instead of O(n).
+  - `Close` closes both files.
+- 6 new tests: file creation, growth, random-access reads with variable payloads, index rebuild after delete, partial-index rebuild, and direct floor-lookup correctness.
+
+### Kafka concepts introduced
+- **Sidecar index** mapping offset → byte position; fixed entry size enables binary search by entry number.
+- **Relative offsets** in the index (so 4-byte fields suffice).
+- **Floor lookup** — the algorithm that works for both dense and sparse indexes; flip a write-side policy to get sparse, the read path is unchanged.
+- **The index is a regenerable cache; the `.log` is truth.** Rebuild on startup is a normal part of recovery.
+- **Write order matters**: `.log` before index so any crash leaves an over-counted `.log` (recoverable) and never an index entry pointing at non-existent data.
+
 ## Step 3 — On-disk segment (durability)
 
 **Commit:** [`8cf35c7`](https://github.com/anuragsoni300/Kafka-golang/commit/8cf35c7)

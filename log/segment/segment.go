@@ -64,7 +64,7 @@ type Record struct {
 	Value  []byte
 }
 
-// Segment is one append-only file on disk.
+// Segment is one append-only file on disk, plus its sidecar index.
 //
 // WHY store baseOffset?
 // The file is named after baseOffset (e.g. "00000000000000000000.log") so we
@@ -77,6 +77,7 @@ type Record struct {
 // Open by scanning the file once.
 type Segment struct {
 	file       *os.File
+	index      *Index // sidecar offset->position index (Step 4)
 	baseOffset uint64 // offset of the first record stored in this file
 	nextOffset uint64 // offset the NEXT Append will receive
 	size       int64  // current file size in bytes
@@ -118,14 +119,25 @@ func Open(dir string, baseOffset uint64) (*Segment, error) {
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
 
+	idx, err := OpenIndex(dir, baseOffset)
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("open index: %w", err)
+	}
+
 	s := &Segment{
 		file:       f,
+		index:      idx,
 		baseOffset: baseOffset,
 		nextOffset: baseOffset,
 	}
 
-	// Recover counters by scanning the file from the start.
+	// Recover counters by scanning the file from the start. This also rebuilds
+	// any index entries that are missing (e.g. because the index was lost or
+	// truncated after a crash). The .log file is the source of truth; the
+	// index is a regenerable cache.
 	if err := s.recover(); err != nil {
+		_ = idx.Close()
 		_ = f.Close()
 		return nil, fmt.Errorf("recover %s: %w", path, err)
 	}
@@ -146,16 +158,21 @@ func (s *Segment) recover() error {
 		return err
 	}
 
-	var pos int64
+	// Number of index entries that already exist. Anything we discover beyond
+	// this count needs to be added to the index (rebuild-on-recovery).
+	existingIdx := s.index.NumEntries()
+
+	var pos int64     // byte position where the CURRENT record starts
+	var recIdx uint32 // 0-based count of records seen in this segment
 	var lenBuf [lenPrefixBytes]byte
 	for {
+		recStart := pos
 		n, err := io.ReadFull(s.file, lenBuf[:])
 		if err == io.EOF {
 			break // clean end of file
 		}
 		if err == io.ErrUnexpectedEOF {
-			// We got a partial length prefix. Truncate to the last known-good
-			// position and stop. The trailing partial bytes are unrecoverable.
+			// Partial length prefix. Truncate to last known-good position.
 			return s.truncateTo(pos)
 		}
 		if err != nil {
@@ -163,29 +180,36 @@ func (s *Segment) recover() error {
 		}
 
 		recLen := binary.BigEndian.Uint32(lenBuf[:])
-		// Skip the payload bytes by seeking; faster than reading them into a buffer.
 		newPos, err := s.file.Seek(int64(recLen), io.SeekCurrent)
 		if err != nil {
 			return err
 		}
 
-		// Check we actually have that many bytes; the seek may have gone past EOF.
 		stat, err := s.file.Stat()
 		if err != nil {
 			return err
 		}
 		if newPos > stat.Size() {
-			// Partial payload after a valid length prefix. Truncate and stop.
+			// Partial payload after valid length prefix. Truncate and stop.
 			return s.truncateTo(pos)
 		}
 
+		// If the index is missing this entry, add it. This is how we recover
+		// from a lost or truncated index: the .log file alone is enough to
+		// reconstruct the index. (Real Kafka does exactly this on startup.)
+		if recIdx >= existingIdx {
+			if err := s.index.Append(recIdx, uint32(recStart)); err != nil {
+				return fmt.Errorf("rebuild index entry %d: %w", recIdx, err)
+			}
+		}
+
 		pos = newPos
+		recIdx++
 		_ = n
 		s.nextOffset++
 	}
 
 	s.size = pos
-	// Position the file at the end so future appends go to the right place.
 	_, err := s.file.Seek(0, io.SeekEnd)
 	return err
 }
@@ -219,6 +243,8 @@ func (s *Segment) truncateTo(pos int64) error {
 // already has the data. We expose Sync() separately so callers can choose
 // their durability story — this mirrors Kafka's acks=1 vs acks=all knob.
 func (s *Segment) Append(value []byte) (uint64, error) {
+	recStart := s.size // byte position this record will occupy
+
 	buf := make([]byte, lenPrefixBytes+len(value))
 	binary.BigEndian.PutUint32(buf[:lenPrefixBytes], uint32(len(value)))
 	copy(buf[lenPrefixBytes:], value)
@@ -232,6 +258,17 @@ func (s *Segment) Append(value []byte) (uint64, error) {
 	}
 
 	offset := s.nextOffset
+	relOffset := uint32(offset - s.baseOffset)
+
+	// Write the index entry AFTER the log entry. Why this order?
+	// If we crash between the two writes, the .log has the record but the
+	// index doesn't — which is fine: recover() rebuilds missing index entries
+	// from the .log. The reverse order would be a bug: an index entry pointing
+	// to a non-existent .log position.
+	if err := s.index.Append(relOffset, uint32(recStart)); err != nil {
+		return 0, fmt.Errorf("index append: %w", err)
+	}
+
 	s.nextOffset++
 	s.size += int64(n)
 	return offset, nil
@@ -255,35 +292,34 @@ func (s *Segment) Sync() error {
 
 // Read returns the record at the given absolute offset.
 //
-// WHY scan from the start?
-// Without an index, we have no way to map "offset 42" to a byte position in
-// the file. We must replay framing from byte 0, counting records until we
-// reach the one we want. This is O(n) per read — clearly unacceptable for
-// production, which is why Step 4 introduces an index file that makes this
-// O(log n) (or effectively O(1) given Kafka's sparse indexing).
-//
-// WHY allowed at all then? Two reasons:
-//  1. Step-by-step learning: feel the pain that the index solves.
-//  2. Reads of *recent* records (the common case) are still cheap because
-//     the OS page cache holds the tail of the file in RAM.
+// Step 3 had to scan from byte 0 — O(n). With the Step 4 index, we ask the
+// index for the closest entry at-or-before our target (O(log n)), then scan
+// forward in the .log file until we hit the exact offset. With a dense index
+// (one entry per record) the forward scan reads exactly one record. With a
+// sparse index it reads a few. Either way: bounded work, no full-file scan.
 func (s *Segment) Read(offset uint64) (Record, error) {
 	if offset < s.baseOffset || offset >= s.nextOffset {
 		return Record{}, ErrOffsetOutOfRange
 	}
-	target := offset - s.baseOffset // Nth record in this file (0-based)
+	target := offset - s.baseOffset
+	relTarget := uint32(target)
 
-	// Read from a fresh position so concurrent Reads don't fight over the
-	// file's seek cursor. ReadAt takes an absolute position and does NOT
-	// move the cursor — it's the right tool for random reads on a shared fd.
-	var pos int64
+	entry, err := s.index.Lookup(relTarget)
+	if err != nil && err != ErrIndexEmpty {
+		return Record{}, err
+	}
+	// Start scanning the .log from the indexed position, reading records
+	// until we reach the target offset.
+	pos := int64(entry.Position)
+	curRel := entry.RelOffset
 	var lenBuf [lenPrefixBytes]byte
-	for i := uint64(0); ; i++ {
+	for {
 		if _, err := s.file.ReadAt(lenBuf[:], pos); err != nil {
 			return Record{}, err
 		}
 		recLen := binary.BigEndian.Uint32(lenBuf[:])
 
-		if i == target {
+		if curRel == relTarget {
 			value := make([]byte, recLen)
 			if _, err := s.file.ReadAt(value, pos+lenPrefixBytes); err != nil {
 				return Record{}, err
@@ -292,6 +328,7 @@ func (s *Segment) Read(offset uint64) (Record, error) {
 		}
 
 		pos += lenPrefixBytes + int64(recLen)
+		curRel++
 	}
 }
 
@@ -316,8 +353,12 @@ func (s *Segment) Size() int64 { return s.size }
 func (s *Segment) Close() error {
 	syncErr := s.file.Sync()
 	closeErr := s.file.Close()
+	idxErr := s.index.Close()
 	if syncErr != nil {
 		return syncErr
 	}
-	return closeErr
+	if closeErr != nil {
+		return closeErr
+	}
+	return idxErr
 }
