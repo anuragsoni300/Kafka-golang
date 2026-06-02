@@ -11,7 +11,7 @@ _(Things in progress will appear here before they are committed.)_
 
 ## Step 2 — Fetch API: batch reads & pull-based consumers
 
-**Commit:** [`3c3c6f5`](https://github.com/anuragsoni300/Kafka-golang/commit/3c3c6f5)
+**Commit:** [`dfd13bd`](https://github.com/anuragsoni300/Kafka-golang/commit/dfd13bd)
 
 ### Added
 - `log.Log.ReadFrom(offset, maxRecords)` — returns a batch of records starting at `offset`.
