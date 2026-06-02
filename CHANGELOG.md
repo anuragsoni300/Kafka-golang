@@ -11,7 +11,7 @@ _(Things in progress will appear here before they are committed.)_
 
 ## Step 3 — On-disk segment (durability)
 
-**Commit:** `PENDING`
+**Commit:** [`8cf35c7`](https://github.com/anuragsoni300/Kafka-golang/commit/8cf35c7)
 
 ### Added
 - `log/segment/` package with `segment.Segment` — one append-only file on disk.
