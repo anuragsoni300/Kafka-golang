@@ -11,7 +11,7 @@ _(Things in progress will appear here before they are committed.)_
 
 ## Step 4 — Index file (O(log n) reads, rebuildable cache)
 
-**Commit:** `PENDING`
+**Commit:** [`d55ebd7`](https://github.com/anuragsoni300/Kafka-golang/commit/d55ebd7)
 
 ### Added
 - `log/segment/index.go` — sidecar `<baseOffset>.index` with fixed-size 8-byte entries: `(relOffset uint32, position uint32)` big-endian.
