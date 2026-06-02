@@ -168,10 +168,7 @@ func (l *Log) ReadFrom(offset uint64, maxRecords int) ([]Record, error) {
 		return nil, ErrOffsetOutOfRange
 	}
 
-	stop := offset + uint64(maxRecords)
-	if stop > end {
-		stop = end
-	}
+	stop := min(offset + uint64(maxRecords), end)
 
 	// WHY copy the slice AND each Value (instead of returning l.records[offset:stop])?
 	// Returning the underlying slice would expose our internal storage —

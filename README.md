@@ -29,7 +29,9 @@ See `CHANGELOG.md` for what's done so far.
 
 ```
 kafka-scratch/
-├── log/        # The commit log (Steps 1–5)
+├── log/
+│   ├── log.go            # In-memory commit log (Steps 1–2)
+│   └── segment/          # On-disk segment file (Steps 3–4)
 ├── README.md
 └── CHANGELOG.md
 ```

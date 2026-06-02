@@ -96,7 +96,7 @@ func TestReadFromReturnsBatch(t *testing.T) {
 // only 12 are available.
 func TestReadFromTruncatesAtEnd(t *testing.T) {
 	l := New()
-	for i := 0; i < 5; i++ {
+	for range 5 {
 		l.Append([]byte("x"))
 	}
 
@@ -174,7 +174,7 @@ func TestConcurrentAppends(t *testing.T) {
 	}
 
 	seen := make(map[uint64]bool, n)
-	for i := uint64(0); i < n; i++ {
+	for i := range uint64(n) {
 		rec, err := l.Read(i)
 		if err != nil {
 			t.Fatalf("read %d: %v", i, err)

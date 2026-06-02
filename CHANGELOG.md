@@ -9,6 +9,29 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/).
 
 _(Things in progress will appear here before they are committed.)_
 
+## Step 3 — On-disk segment (durability)
+
+**Commit:** `PENDING`
+
+### Added
+- `log/segment/` package with `segment.Segment` — one append-only file on disk.
+  - On-disk format: length-prefixed records (4-byte big-endian length + payload).
+  - Files named `<baseOffset:20d>.log` (matches Kafka).
+  - `Open(dir, baseOffset)` creates/opens and **recovers** by scanning the file from byte 0, truncating any trailing partial write.
+  - `Append(value)` writes length-prefix + payload in one `Write` call (no torn frames between concurrent readers).
+  - `Read(offset)` does an O(n) scan — deliberately, to motivate the index in Step 4.
+  - `Sync()` exposed separately so callers choose durability vs throughput (mirrors Kafka `acks=1` vs `acks=all` + `log.flush.*`).
+  - `Close()` syncs then closes.
+- Tests: round-trip, persistence across reopen, **crash recovery from partial write**, out-of-range both sides, filename convention.
+
+### Kafka concepts introduced
+- **Segments** — splitting a partition's log into fixed-size files (cheap retention deletes, immutable older files unlock zero-copy/replication).
+- **Length-prefix framing** — how variable-length records live in a flat file.
+- **Sequential writes are fast** — why disk-backed Kafka isn't slow.
+- **Page cache + replication ≈ durability without fsync-per-write** — the durability/throughput knob.
+- **Log recovery on startup** — scan the tail, truncate partial writes.
+- **Big-endian on-disk format** matches future wire format.
+
 ## Step 2 — Fetch API: batch reads & pull-based consumers
 
 **Commit:** [`dfd13bd`](https://github.com/anuragsoni300/Kafka-golang/commit/dfd13bd)
